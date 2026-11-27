@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"runtime"
 	"sync"
 	"time"
@@ -969,7 +970,13 @@ func (c *cache) Save(w io.Writer) (err error) {
 	}()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	registered := make(map[reflect.Type]struct{})
 	for _, v := range c.items {
+		t := reflect.TypeOf(v.Object)
+		if _, ok := registered[t]; ok {
+			continue
+		}
+		registered[t] = struct{}{}
 		gob.Register(v.Object)
 	}
 	err = enc.Encode(&c.items)
