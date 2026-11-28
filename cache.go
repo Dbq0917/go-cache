@@ -1,11 +1,14 @@
 package cache
 
 import (
+	"container/heap"
+	"container/list"
 	"encoding/gob"
 	"fmt"
 	"io"
 	"os"
 	"runtime"
+	"sort"
 	"sync"
 	"time"
 )
@@ -13,6 +16,7 @@ import (
 type Item struct {
 	Object     interface{}
 	Expiration int64
+	order      uint64
 }
 
 // Returns true if the item has expired.
@@ -32,53 +36,115 @@ const (
 	DefaultExpiration time.Duration = 0
 )
 
+type expirationEntry struct {
+	key        string
+	expiration int64
+	index      int
+}
+
+type expirationHeap []*expirationEntry
+
+func (h expirationHeap) Len() int { return len(h) }
+
+func (h expirationHeap) Less(i, j int) bool {
+	return h[i].expiration < h[j].expiration
+}
+
+func (h expirationHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+
+func (h *expirationHeap) Push(x interface{}) {
+	entry := x.(*expirationEntry)
+	entry.index = len(*h)
+	*h = append(*h, entry)
+}
+
+func (h *expirationHeap) Pop() interface{} {
+	old := *h
+	n := len(old)
+	entry := old[n-1]
+	old[n-1] = nil
+	entry.index = -1
+	*h = old[:n-1]
+	return entry
+}
+
 type Cache struct {
 	*cache
 	// If this is confusing, see the comment at the bottom of New()
 }
 
 type cache struct {
-	defaultExpiration time.Duration
-	items             map[string]Item
-	mu                sync.RWMutex
-	onEvicted         func(string, interface{})
-	janitor           *janitor
+	defaultExpiration   time.Duration
+	items               map[string]Item
+	mu                  sync.RWMutex
+	onEvicted           func(string, interface{})
+	janitor             *janitor
+	maxItems            int
+	evictionOrder       *list.List
+	evictionIndex       map[string]*list.Element
+	expirationHeap      expirationHeap
+	expirationIndex     map[string]*expirationEntry
+	metadataInitialized bool
+	nextOrder           uint64
 }
 
 // Add an item to the cache, replacing any existing item. If the duration is 0
 // (DefaultExpiration), the cache's default expiration time is used. If it is -1
 // (NoExpiration), the item never expires.
 func (c *cache) Set(k string, x interface{}, d time.Duration) {
-	// "Inlining" of set
+	c.mu.Lock()
+	evicted := c.setLocked(k, x, d, time.Now().UnixNano())
+	onEvicted := c.onEvicted
+	c.mu.Unlock()
+	notifyEvicted(onEvicted, evicted)
+}
+
+func (c *cache) setLocked(k string, x interface{}, d time.Duration, now int64) []keyAndValue {
 	var e int64
 	if d == DefaultExpiration {
 		d = c.defaultExpiration
 	}
 	if d > 0 {
-		e = time.Now().Add(d).UnixNano()
+		e = now + int64(d)
 	}
-	c.mu.Lock()
+
+	var evicted []keyAndValue
+	if c.maxItems > 0 {
+		c.ensureMetadataLocked()
+		if _, found := c.items[k]; !found {
+			evicted = c.makeRoomLocked(now)
+		}
+	}
 	c.items[k] = Item{
 		Object:     x,
 		Expiration: e,
+		order:      c.nextItemOrder(),
 	}
-	// TODO: Calls to mu.Unlock are currently not deferred because defer
-	// adds ~200 ns (as of go1.)
-	c.mu.Unlock()
+	if c.maxItems > 0 {
+		c.trackLocked(k, e)
+		if len(c.items) > c.maxItems {
+			evicted = append(evicted, c.purgeExpiredLocked(now)...)
+			for len(c.items) > c.maxItems {
+				if !c.evictOldestLocked(&evicted) {
+					break
+				}
+			}
+		}
+	}
+	return evicted
+}
+
+func (c *cache) nextItemOrder() uint64 {
+	c.nextOrder++
+	return c.nextOrder
 }
 
 func (c *cache) set(k string, x interface{}, d time.Duration) {
-	var e int64
-	if d == DefaultExpiration {
-		d = c.defaultExpiration
-	}
-	if d > 0 {
-		e = time.Now().Add(d).UnixNano()
-	}
-	c.items[k] = Item{
-		Object:     x,
-		Expiration: e,
-	}
+	c.setLocked(k, x, d, time.Now().UnixNano())
 }
 
 // Add an item to the cache, replacing any existing item, using the default
@@ -96,8 +162,10 @@ func (c *cache) Add(k string, x interface{}, d time.Duration) error {
 		c.mu.Unlock()
 		return fmt.Errorf("Item %s already exists", k)
 	}
-	c.set(k, x, d)
+	evicted := c.setLocked(k, x, d, time.Now().UnixNano())
+	onEvicted := c.onEvicted
 	c.mu.Unlock()
+	notifyEvicted(onEvicted, evicted)
 	return nil
 }
 
@@ -110,9 +178,158 @@ func (c *cache) Replace(k string, x interface{}, d time.Duration) error {
 		c.mu.Unlock()
 		return fmt.Errorf("Item %s doesn't exist", k)
 	}
-	c.set(k, x, d)
+	evicted := c.setLocked(k, x, d, time.Now().UnixNano())
+	onEvicted := c.onEvicted
 	c.mu.Unlock()
+	notifyEvicted(onEvicted, evicted)
 	return nil
+}
+
+func notifyEvicted(f func(string, interface{}), evicted []keyAndValue) {
+	if f == nil {
+		return
+	}
+	for _, item := range evicted {
+		f(item.key, item.value)
+	}
+}
+
+func (c *cache) ensureMetadataLocked() {
+	if c.maxItems <= 0 || c.metadataInitialized {
+		return
+	}
+	c.evictionOrder = list.New()
+	c.evictionIndex = make(map[string]*list.Element, len(c.items))
+	c.expirationHeap = make(expirationHeap, 0, len(c.items))
+	c.expirationIndex = make(map[string]*expirationEntry, len(c.items))
+	items := make([]struct {
+		key        string
+		expiration int64
+		order      uint64
+	}, 0, len(c.items))
+	for k, item := range c.items {
+		items = append(items, struct {
+			key        string
+			expiration int64
+			order      uint64
+		}{k, item.Expiration, item.order})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].order == items[j].order {
+			return items[i].key < items[j].key
+		}
+		return items[i].order < items[j].order
+	})
+	for _, item := range items {
+		c.trackLocked(item.key, item.expiration)
+	}
+	c.metadataInitialized = true
+}
+
+func (c *cache) clearMetadataLocked() {
+	c.evictionOrder = nil
+	c.evictionIndex = nil
+	c.expirationHeap = nil
+	c.expirationIndex = nil
+	c.metadataInitialized = false
+}
+
+func (c *cache) trackLocked(k string, expiration int64) {
+	if elem, found := c.evictionIndex[k]; found {
+		c.evictionOrder.MoveToBack(elem)
+	} else {
+		c.evictionIndex[k] = c.evictionOrder.PushBack(k)
+	}
+
+	if expiration <= 0 {
+		if entry, found := c.expirationIndex[k]; found {
+			heap.Remove(&c.expirationHeap, entry.index)
+			delete(c.expirationIndex, k)
+		}
+		return
+	}
+	if entry, found := c.expirationIndex[k]; found {
+		entry.expiration = expiration
+		heap.Fix(&c.expirationHeap, entry.index)
+		return
+	}
+	entry := &expirationEntry{
+		key:        k,
+		expiration: expiration,
+	}
+	heap.Push(&c.expirationHeap, entry)
+	c.expirationIndex[k] = entry
+}
+
+func (c *cache) untrackLocked(k string) {
+	if elem, found := c.evictionIndex[k]; found {
+		c.evictionOrder.Remove(elem)
+		delete(c.evictionIndex, k)
+	}
+	if entry, found := c.expirationIndex[k]; found {
+		heap.Remove(&c.expirationHeap, entry.index)
+		delete(c.expirationIndex, k)
+	}
+}
+
+func (c *cache) purgeExpiredLocked(now int64) []keyAndValue {
+	var evicted []keyAndValue
+	for len(c.expirationHeap) > 0 && c.expirationHeap[0].expiration <= now {
+		entry := heap.Pop(&c.expirationHeap).(*expirationEntry)
+		delete(c.expirationIndex, entry.key)
+
+		item, found := c.items[entry.key]
+		if !found || item.Expiration != entry.expiration {
+			continue
+		}
+		c.removeEvictionLocked(entry.key)
+		delete(c.items, entry.key)
+		evicted = append(evicted, keyAndValue{entry.key, item.Object})
+	}
+	return evicted
+}
+
+func (c *cache) removeEvictionLocked(k string) {
+	if elem, found := c.evictionIndex[k]; found {
+		c.evictionOrder.Remove(elem)
+		delete(c.evictionIndex, k)
+	}
+}
+
+func (c *cache) evictOldestLocked(evicted *[]keyAndValue) bool {
+	for c.evictionOrder != nil && c.evictionOrder.Len() > 0 {
+		elem := c.evictionOrder.Front()
+		k := elem.Value.(string)
+		c.evictionOrder.Remove(elem)
+		delete(c.evictionIndex, k)
+
+		item, found := c.items[k]
+		if !found {
+			continue
+		}
+		if entry, found := c.expirationIndex[k]; found {
+			heap.Remove(&c.expirationHeap, entry.index)
+			delete(c.expirationIndex, k)
+		}
+		delete(c.items, k)
+		*evicted = append(*evicted, keyAndValue{k, item.Object})
+		return true
+	}
+	return false
+}
+
+func (c *cache) makeRoomLocked(now int64) []keyAndValue {
+	if c.maxItems <= 0 {
+		return nil
+	}
+	c.ensureMetadataLocked()
+	evicted := c.purgeExpiredLocked(now)
+	for len(c.items) >= c.maxItems {
+		if !c.evictOldestLocked(&evicted) {
+			break
+		}
+	}
+	return evicted
 }
 
 // Get an item from the cache. Returns the item or nil, and a bool indicating
@@ -905,21 +1122,23 @@ func (c *cache) DecrementFloat64(k string, n float64) (float64, error) {
 func (c *cache) Delete(k string) {
 	c.mu.Lock()
 	v, evicted := c.delete(k)
+	onEvicted := c.onEvicted
 	c.mu.Unlock()
-	if evicted {
-		c.onEvicted(k, v)
+	if evicted && onEvicted != nil {
+		onEvicted(k, v)
 	}
 }
 
 func (c *cache) delete(k string) (interface{}, bool) {
-	if c.onEvicted != nil {
-		if v, found := c.items[k]; found {
-			delete(c.items, k)
-			return v.Object, true
-		}
+	v, found := c.items[k]
+	if !found {
+		return nil, false
 	}
 	delete(c.items, k)
-	return nil, false
+	if c.metadataInitialized {
+		c.untrackLocked(k)
+	}
+	return v.Object, true
 }
 
 type keyAndValue struct {
@@ -929,22 +1148,26 @@ type keyAndValue struct {
 
 // Delete all expired items from the cache.
 func (c *cache) DeleteExpired() {
-	var evictedItems []keyAndValue
 	now := time.Now().UnixNano()
 	c.mu.Lock()
-	for k, v := range c.items {
-		// "Inlining" of expired
-		if v.Expiration > 0 && now > v.Expiration {
-			ov, evicted := c.delete(k)
-			if evicted {
-				evictedItems = append(evictedItems, keyAndValue{k, ov})
+	var evictedItems []keyAndValue
+	if c.maxItems > 0 {
+		c.ensureMetadataLocked()
+		evictedItems = c.purgeExpiredLocked(now)
+	} else {
+		for k, v := range c.items {
+			// "Inlining" of expired
+			if v.Expiration > 0 && now > v.Expiration {
+				ov, evicted := c.delete(k)
+				if evicted {
+					evictedItems = append(evictedItems, keyAndValue{k, ov})
+				}
 			}
 		}
 	}
+	onEvicted := c.onEvicted
 	c.mu.Unlock()
-	for _, v := range evictedItems {
-		c.onEvicted(v.key, v.value)
-	}
+	notifyEvicted(onEvicted, evictedItems)
 }
 
 // Sets an (optional) function that is called with the key and value when an
@@ -954,6 +1177,43 @@ func (c *cache) OnEvicted(f func(string, interface{})) {
 	c.mu.Lock()
 	c.onEvicted = f
 	c.mu.Unlock()
+}
+
+// SetMaxItems sets the maximum number of items retained by the cache. A value
+// less than or equal to zero disables the limit. When the limit is reached,
+// expired items are removed first, followed by the least recently written
+// items. Items evicted to enforce the limit are reported through OnEvicted.
+func (c *cache) SetMaxItems(maxItems int) {
+	c.mu.Lock()
+	if maxItems < 0 {
+		maxItems = 0
+	}
+	c.maxItems = maxItems
+	if maxItems == 0 {
+		c.clearMetadataLocked()
+		c.mu.Unlock()
+		return
+	}
+
+	c.metadataInitialized = false
+	c.ensureMetadataLocked()
+	evicted := c.purgeExpiredLocked(time.Now().UnixNano())
+	for len(c.items) > c.maxItems {
+		if !c.evictOldestLocked(&evicted) {
+			break
+		}
+	}
+	onEvicted := c.onEvicted
+	c.mu.Unlock()
+	notifyEvicted(onEvicted, evicted)
+}
+
+// MaxItems returns the configured item limit. Zero means there is no limit.
+func (c *cache) MaxItems() int {
+	c.mu.RLock()
+	maxItems := c.maxItems
+	c.mu.RUnlock()
+	return maxItems
 }
 
 // Write the cache's items (using Gob) to an io.Writer.
@@ -1005,13 +1265,26 @@ func (c *cache) Load(r io.Reader) error {
 	err := dec.Decode(&items)
 	if err == nil {
 		c.mu.Lock()
-		defer c.mu.Unlock()
+		if c.maxItems > 0 {
+			c.ensureMetadataLocked()
+		}
+		var evicted []keyAndValue
 		for k, v := range items {
 			ov, found := c.items[k]
 			if !found || ov.Expired() {
+				if !found && c.maxItems > 0 {
+					evicted = append(evicted, c.makeRoomLocked(time.Now().UnixNano())...)
+				}
+				v.order = c.nextItemOrder()
 				c.items[k] = v
+				if c.maxItems > 0 {
+					c.trackLocked(k, v.Expiration)
+				}
 			}
 		}
+		onEvicted := c.onEvicted
+		c.mu.Unlock()
+		notifyEvicted(onEvicted, evicted)
 	}
 	return err
 }
@@ -1047,6 +1320,7 @@ func (c *cache) Items() map[string]Item {
 				continue
 			}
 		}
+		v.order = 0
 		m[k] = v
 	}
 	return m
@@ -1065,6 +1339,8 @@ func (c *cache) ItemCount() int {
 func (c *cache) Flush() {
 	c.mu.Lock()
 	c.items = map[string]Item{}
+	c.clearMetadataLocked()
+	c.nextOrder = 0
 	c.mu.Unlock()
 }
 
@@ -1099,7 +1375,7 @@ func runJanitor(c *cache, ci time.Duration) {
 	go j.Run(c)
 }
 
-func newCache(de time.Duration, m map[string]Item) *cache {
+func newCache(de time.Duration, m map[string]Item, maxItems ...int) *cache {
 	if de == 0 {
 		de = -1
 	}
@@ -1107,11 +1383,35 @@ func newCache(de time.Duration, m map[string]Item) *cache {
 		defaultExpiration: de,
 		items:             m,
 	}
+	if len(maxItems) > 0 {
+		c.maxItems = maxItems[0]
+		if c.maxItems < 0 {
+			c.maxItems = 0
+		}
+	}
+	for k, item := range c.items {
+		if item.order == 0 {
+			c.nextItemOrder()
+			item.order = c.nextOrder
+			c.items[k] = item
+		} else if item.order > c.nextOrder {
+			c.nextOrder = item.order
+		}
+	}
+	if c.maxItems > 0 {
+		c.ensureMetadataLocked()
+		var evicted []keyAndValue
+		for len(c.items) > c.maxItems {
+			if !c.evictOldestLocked(&evicted) {
+				break
+			}
+		}
+	}
 	return c
 }
 
-func newCacheWithJanitor(de time.Duration, ci time.Duration, m map[string]Item) *Cache {
-	c := newCache(de, m)
+func newCacheWithJanitor(de time.Duration, ci time.Duration, m map[string]Item, maxItems ...int) *Cache {
+	c := newCache(de, m, maxItems...)
 	// This trick ensures that the janitor goroutine (which--granted it
 	// was enabled--is running DeleteExpired on c forever) does not keep
 	// the returned C object from being garbage collected. When it is
@@ -1130,9 +1430,17 @@ func newCacheWithJanitor(de time.Duration, ci time.Duration, m map[string]Item) 
 // the items in the cache never expire (by default), and must be deleted
 // manually. If the cleanup interval is less than one, expired items are not
 // deleted from the cache before calling c.DeleteExpired().
-func New(defaultExpiration, cleanupInterval time.Duration) *Cache {
+// An optional maxItems argument sets the maximum number of retained items;
+// non-positive values leave the cache unbounded.
+func New(defaultExpiration, cleanupInterval time.Duration, maxItems ...int) *Cache {
 	items := make(map[string]Item)
-	return newCacheWithJanitor(defaultExpiration, cleanupInterval, items)
+	return newCacheWithJanitor(defaultExpiration, cleanupInterval, items, maxItems...)
+}
+
+// NewWithMaxItems is equivalent to New with an item limit. A non-positive
+// limit leaves the cache unbounded.
+func NewWithMaxItems(defaultExpiration, cleanupInterval time.Duration, maxItems int) *Cache {
+	return New(defaultExpiration, cleanupInterval, maxItems)
 }
 
 // Return a new cache with a given default expiration duration and cleanup
@@ -1140,6 +1448,8 @@ func New(defaultExpiration, cleanupInterval time.Duration) *Cache {
 // the items in the cache never expire (by default), and must be deleted
 // manually. If the cleanup interval is less than one, expired items are not
 // deleted from the cache before calling c.DeleteExpired().
+// An optional maxItems argument sets the maximum number of retained items;
+// non-positive values leave the cache unbounded.
 //
 // NewFrom() also accepts an items map which will serve as the underlying map
 // for the cache. This is useful for starting from a deserialized cache
@@ -1156,6 +1466,12 @@ func New(defaultExpiration, cleanupInterval time.Duration) *Cache {
 // gob.Register() the individual types stored in the cache before encoding a
 // map retrieved with c.Items(), and to register those same types before
 // decoding a blob containing an items map.
-func NewFrom(defaultExpiration, cleanupInterval time.Duration, items map[string]Item) *Cache {
-	return newCacheWithJanitor(defaultExpiration, cleanupInterval, items)
+func NewFrom(defaultExpiration, cleanupInterval time.Duration, items map[string]Item, maxItems ...int) *Cache {
+	return newCacheWithJanitor(defaultExpiration, cleanupInterval, items, maxItems...)
+}
+
+// NewFromWithMaxItems is equivalent to NewFrom with an item limit. If the
+// supplied map is larger than maxItems, it is trimmed to the limit.
+func NewFromWithMaxItems(defaultExpiration, cleanupInterval time.Duration, items map[string]Item, maxItems int) *Cache {
+	return NewFrom(defaultExpiration, cleanupInterval, items, maxItems)
 }

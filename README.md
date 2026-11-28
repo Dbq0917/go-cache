@@ -78,6 +78,25 @@ func main() {
 }
 ```
 
+### Bounding cache size
+
+Use the optional third argument to `New`, or `NewWithMaxItems`, to cap the
+number of cached items:
+
+```go
+// Keep at most 10,000 items. A non-positive value means no limit.
+c := cache.NewWithMaxItems(5*time.Minute, 10*time.Minute, 10000)
+
+// The limit can also be changed at runtime. Lowering it immediately trims the
+// cache to the new size.
+c.SetMaxItems(20000)
+```
+
+When the cache is full, already-expired entries are reclaimed first. If the
+cache is still full, the least recently written entry is evicted. Capacity
+evictions are reported through `OnEvicted` just like explicit deletes, and
+`Add` continues to return an error only when the key already exists.
+
 ### Reference
 
 `godoc` or [http://godoc.org/github.com/patrickmn/go-cache](http://godoc.org/github.com/patrickmn/go-cache)

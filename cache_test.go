@@ -1160,6 +1160,111 @@ func TestItemCount(t *testing.T) {
 	}
 }
 
+func TestMaxItemsEvictsOldest(t *testing.T) {
+	tc := New(DefaultExpiration, 0, 2)
+	tc.Set("a", 1, NoExpiration)
+	tc.Set("b", 2, NoExpiration)
+	tc.Set("c", 3, NoExpiration)
+
+	if n := tc.ItemCount(); n != 2 {
+		t.Fatalf("Item count is not 2: %d", n)
+	}
+	if _, found := tc.Get("a"); found {
+		t.Error("a should have been evicted")
+	}
+	if _, found := tc.Get("b"); !found {
+		t.Error("b should still be present")
+	}
+	if _, found := tc.Get("c"); !found {
+		t.Error("c should still be present")
+	}
+}
+
+func TestAddWithMaxItems(t *testing.T) {
+	tc := New(DefaultExpiration, 0, 1)
+	if err := tc.Add("a", 1, NoExpiration); err != nil {
+		t.Fatal("Couldn't add a:", err)
+	}
+	if err := tc.Add("b", 2, NoExpiration); err != nil {
+		t.Fatal("Couldn't add b after eviction:", err)
+	}
+	if err := tc.Add("b", 3, NoExpiration); err == nil {
+		t.Fatal("Adding b again should return an already exists error")
+	}
+	if _, found := tc.Get("a"); found {
+		t.Error("a should have been evicted")
+	}
+}
+
+func TestMaxItemsEvictsExpiredFirst(t *testing.T) {
+	tc := New(DefaultExpiration, 0, 2)
+	tc.Set("expired", 1, time.Millisecond)
+	tc.Set("live", 2, NoExpiration)
+	time.Sleep(5 * time.Millisecond)
+
+	tc.Set("new", 3, NoExpiration)
+
+	if _, found := tc.Get("expired"); found {
+		t.Error("expired item should have been removed")
+	}
+	if _, found := tc.Get("live"); !found {
+		t.Error("live item should not have been evicted")
+	}
+	if _, found := tc.Get("new"); !found {
+		t.Error("new item should be present")
+	}
+}
+
+func TestMaxItemsEvictionCallbackOutsideLock(t *testing.T) {
+	tc := New(DefaultExpiration, 0, 1)
+	called := false
+	tc.OnEvicted(func(k string, v interface{}) {
+		called = true
+		tc.ItemCount()
+	})
+	tc.Set("a", 1, NoExpiration)
+	tc.Set("b", 2, NoExpiration)
+
+	if !called {
+		t.Error("eviction callback was not called")
+	}
+}
+
+func TestSetMaxItemsTrimsExistingItems(t *testing.T) {
+	tc := New(DefaultExpiration, 0)
+	tc.Set("a", 1, NoExpiration)
+	tc.Set("b", 2, NoExpiration)
+	tc.Set("c", 3, NoExpiration)
+	tc.SetMaxItems(2)
+
+	if n := tc.ItemCount(); n != 2 {
+		t.Fatalf("Item count is not 2: %d", n)
+	}
+	if _, found := tc.Get("a"); found {
+		t.Error("a should have been evicted")
+	}
+}
+
+func TestMaxItemsConcurrentWrites(t *testing.T) {
+	const maxItems = 64
+	tc := New(DefaultExpiration, 0, maxItems)
+	var wg sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 1000; i++ {
+				tc.Set(strconv.Itoa(worker)+":"+strconv.Itoa(i), i, NoExpiration)
+			}
+		}(worker)
+	}
+	wg.Wait()
+
+	if n := tc.ItemCount(); n > maxItems {
+		t.Fatalf("Item count exceeded limit: %d", n)
+	}
+}
+
 func TestFlush(t *testing.T) {
 	tc := New(DefaultExpiration, 0)
 	tc.Set("foo", "bar", DefaultExpiration)
